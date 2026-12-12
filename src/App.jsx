@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { initializeApp } from 'firebase/app';
 import {
   get,
@@ -20,15 +20,16 @@ const firebaseConfig = {
   authDomain: import.meta.env.VITE_FIREBASE_AUTH_DOMAIN,
   databaseURL: import.meta.env.VITE_FIREBASE_DATABASE_URL,
   projectId: import.meta.env.VITE_FIREBASE_PROJECT_ID,
-  storageBucket: import.meta.env.VITE_FIREBASE_STORAGE_BUCKET,
   messagingSenderId: import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID,
   appId: import.meta.env.VITE_FIREBASE_APP_ID
 };
-const database = Object.values(firebaseConfig).every(Boolean)
-  ? getDatabase(initializeApp(firebaseConfig))
-  : null;
+const firebaseApp = Object.values(firebaseConfig).every(Boolean) ? initializeApp(firebaseConfig) : null;
+const database = firebaseApp ? getDatabase(firebaseApp) : null;
 const MAX_CHAT_MESSAGES = 16;
 const BID_WINDOW_MS = 7000;
+const MAX_CHAT_IMAGE_SIZE = 5 * 1024 * 1024;
+const CLOUDINARY_CLOUD_NAME = import.meta.env.VITE_CLOUDINARY_CLOUD_NAME;
+const CLOUDINARY_UPLOAD_PRESET = import.meta.env.VITE_CLOUDINARY_UPLOAD_PRESET;
 const getMember = () => JSON.parse(sessionStorage.getItem('bidly-member') || 'null');
 
 function Logo() {
@@ -94,6 +95,10 @@ function Auction() {
   const [secondsRemaining, setSecondsRemaining] = useState(0);
   const [messages, setMessages] = useState([]);
   const [message, setMessage] = useState('');
+  const [selectedImage, setSelectedImage] = useState(null);
+  const [sendingMessage, setSendingMessage] = useState(false);
+  const [chatError, setChatError] = useState('');
+  const imageInputReference = useRef(null);
   const chatReference = useMemo(() => database && ref(database, 'auctionRoom/chat'), []);
   const auctionReference = useMemo(() => database && ref(database, 'auctionRoom/currentAuction'), []);
 
@@ -228,24 +233,82 @@ function Auction() {
       ? { ...value, status: 'paused', outcome: '', currentBid: 10, lastBidder: '', timerEndsAt: 0, auctionId: `${value.player}-${Date.now()}` }
       : value);
   }
-  function sendMessage(event) {
+  function selectChatImage(event) {
+    const image = event.target.files?.[0];
+    event.target.value = '';
+    setChatError('');
+    if (!image) return;
+    if (!image.type.startsWith('image/')) {
+      setChatError('Choose an image file to attach.');
+      return;
+    }
+    if (image.size > MAX_CHAT_IMAGE_SIZE) {
+      setChatError('Images must be 5 MB or smaller.');
+      return;
+    }
+    setSelectedImage(image);
+  }
+  async function sendMessage(event) {
     event.preventDefault();
-    if (!message.trim()) return;
-    const item = { name: member.name, role: isHost ? 'host' : 'player', message: message.trim(), sentAt: Date.now() };
-    if (chatReference) {
-      push(chatReference, item).then(async () => {
+    if (!message.trim() && !selectedImage) return;
+    if (!chatReference) {
+      setChatError('Chat is unavailable. Check the Firebase configuration and try again.');
+      return;
+    }
+    setSendingMessage(true);
+    setChatError('');
+    try {
+      let imageUrl = '';
+      let imageName = '';
+      if (selectedImage) {
+        if (!CLOUDINARY_CLOUD_NAME || !CLOUDINARY_UPLOAD_PRESET) {
+          throw new Error('Cloudinary is not configured. Set its cloud name and upload preset.');
+        }
+        const uploadData = new FormData();
+        uploadData.append('file', selectedImage);
+        uploadData.append('upload_preset', CLOUDINARY_UPLOAD_PRESET);
+        const response = await fetch(
+          `https://api.cloudinary.com/v1_1/${CLOUDINARY_CLOUD_NAME}/image/upload`,
+          { method: 'POST', body: uploadData }
+        );
+        const result = await response.json();
+        if (!response.ok) {
+          throw new Error(result.error?.message || 'Cloudinary image upload failed.');
+        }
+        if (!result.secure_url) {
+          throw new Error('Cloudinary did not return a secure image URL.');
+        }
+        imageUrl = result.secure_url;
+        imageName = selectedImage.name;
+      }
+      const item = {
+        name: member.name,
+        role: isHost ? 'host' : 'player',
+        message: message.trim(),
+        ...(imageUrl ? { imageUrl, imageName } : {}),
+        sentAt: Date.now()
+      };
+      await push(chatReference, item);
+      setMessage('');
+      setSelectedImage(null);
+      try {
         const snapshot = await get(chatReference);
         const entries = Object.entries(snapshot.val() || {}).sort(([, first], [, second]) => first.sentAt - second.sentAt);
         await Promise.all(entries.slice(0, -MAX_CHAT_MESSAGES).map(([key]) => remove(ref(database, `auctionRoom/chat/${key}`))));
-      });
+      } catch {
+        setChatError('Your message was sent, but older chat messages could not be cleaned up.');
+      }
+    } catch (error) {
+      setChatError(`Could not send your message: ${error.message}`);
+    } finally {
+      setSendingMessage(false);
     }
-    setMessage('');
   }
   const isBidding = auction.status === 'bidding';
   const isSold = auction.status === 'sold';
   const isUnsold = auction.status === 'unsold';
   const isComplete = auction.status === 'complete';
-  return <main className="auction-page"><header className="topbar"><Logo /><span className="purse">{isHost ? 'Host controls' : `${purse.toLocaleString()} credits`}</span></header><section className="auction-card"><div><span className="player-label">PLAYER · {auction.player}</span><h2 className="player-name">{auction.player}</h2><span className="muted">Player {auction.playerNumber} of {playerCount} · Base price: 10 credits</span></div><div className="timer">{secondsRemaining}<small> sec</small></div>{!isSold && !isUnsold && !isComplete && <div><strong>{auction.currentBid} Cr</strong>{!isHost && <div className="bid-actions"><button className="button" onClick={() => placeBid(1)} disabled={!isBidding}>+1</button><button className="button" onClick={() => placeBid(2)} disabled={!isBidding}>+2</button></div>}</div>}</section>{isSold && <div className="sold"><strong>SOLD!</strong>{auction.currentBid} Cr<br /><span>{auction.player} · {auction.lastBidder}</span></div>}{isUnsold && <div className="unsold"><strong>UNSOLD</strong><br /><span>{auction.player} received no bids</span></div>}{isComplete && <div className="sold"><strong>AUCTION COMPLETE</strong><br /><span>All {playerCount} players have been processed.</span></div>}{isHost && <div className="host-actions"><button onClick={isBidding ? pauseAuction : resumeAuction} disabled={isSold || isUnsold || isComplete}>{isBidding ? 'Pause' : 'Resume'}</button><button onClick={reauction} disabled={!isSold && !isUnsold}>Re-auction</button></div>}<section className="chat"><h3>Room chat</h3><div className="chat-messages">{messages.map((item, index) => <p className="message" key={`${item.sentAt}-${index}`}><strong>{item.name} ({item.role})</strong>{item.message}</p>)}</div><form className="chat-form" onSubmit={sendMessage}><input value={message} onChange={(event) => setMessage(event.target.value)} placeholder="Message the room..." /><button className="button" type="submit">Send</button></form></section></main>;
+  return <main className="auction-page"><header className="topbar"><Logo /><span className="purse">{isHost ? 'Host controls' : `${purse.toLocaleString()} credits`}</span></header><section className="auction-card"><div><span className="player-label">PLAYER · {auction.player}</span><h2 className="player-name">{auction.player}</h2><span className="muted">Player {auction.playerNumber} of {playerCount} · Base price: 10 credits</span></div><div className="timer">{secondsRemaining}<small> sec</small></div>{!isSold && !isUnsold && !isComplete && <div><strong>{auction.currentBid} Cr</strong>{!isHost && <div className="bid-actions"><button className="button" onClick={() => placeBid(1)} disabled={!isBidding}>+1</button><button className="button" onClick={() => placeBid(2)} disabled={!isBidding}>+2</button></div>}</div>}</section>{isSold && <div className="sold"><strong>SOLD!</strong>{auction.currentBid} Cr<br /><span>{auction.player} · {auction.lastBidder}</span></div>}{isUnsold && <div className="unsold"><strong>UNSOLD</strong><br /><span>{auction.player} received no bids</span></div>}{isComplete && <div className="sold"><strong>AUCTION COMPLETE</strong><br /><span>All {playerCount} players have been processed.</span></div>}{isHost && <div className="host-actions"><button onClick={isBidding ? pauseAuction : resumeAuction} disabled={isSold || isUnsold || isComplete}>{isBidding ? 'Pause' : 'Resume'}</button><button onClick={reauction} disabled={!isSold && !isUnsold}>Re-auction</button></div>}<section className="chat"><h3>Room chat</h3><div className="chat-messages">{messages.map((item, index) => <div className="message" key={`${item.sentAt}-${index}`}><strong>{item.name} ({item.role})</strong>{item.message && <p className="message-text">{item.message}</p>}{item.imageUrl && <a href={item.imageUrl} target="_blank" rel="noreferrer"><img className="chat-image" src={item.imageUrl} alt={item.imageName || `Image shared by ${item.name}`} loading="lazy" /></a>}</div>)}</div><form className="chat-form" onSubmit={sendMessage}><input value={message} onChange={(event) => setMessage(event.target.value)} placeholder="Message the room..." /><input ref={imageInputReference} className="image-file-input" type="file" accept="image/*" onChange={selectChatImage} aria-label="Choose an image to send" />{selectedImage && <span className="selected-image">{selectedImage.name}<button type="button" onClick={() => setSelectedImage(null)} aria-label="Remove attached image">×</button></span>}<button className="attach-button" type="button" onClick={() => imageInputReference.current?.click()} disabled={sendingMessage} aria-label="Attach an image" title="Attach an image">＋ Photo</button><button className="button" type="submit" disabled={sendingMessage}>{sendingMessage ? 'Sending…' : 'Send'}</button></form>{chatError && <p className="chat-error" role="alert">{chatError}</p>}</section></main>;
 }
 
 export default function App() {
